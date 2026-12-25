@@ -1,0 +1,45 @@
+name: intraday-alerts
+
+on:
+  schedule:
+    - cron: "37 9 * * 1-5"
+      timezone: "Asia/Kolkata"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "backtest or live"
+        type: choice
+        options: [backtest, live]
+        default: backtest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intraday-alerts
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: github.event_name == 'workflow_dispatch' || vars.LIVE == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      BACKTEST_ONLY: ${{ inputs.mode == 'backtest' && '1' || '0' }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Run scanner
+        run: |
+          if [ "$BACKTEST_ONLY" = "1" ]; then
+            python alerts.py
+          else
+            python alerts.py > /dev/null   # keep live alerts out of the public log
+          fi
