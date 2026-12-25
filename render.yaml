@@ -1,0 +1,20 @@
+services:
+  - type: cron
+    name: intraday-alerts
+    runtime: python
+    plan: starter
+    region: singapore
+    schedule: "25 4 * * 1-5"   # 9:55 AM India time, Monday to Friday
+    buildCommand: pip install -r requirements.txt
+    startCommand: python alerts.py
+    envVars:
+      - key: UPSTOX_TOKEN
+        sync: false
+      - key: TG_TOKEN
+        sync: false
+      - key: TG_CHAT
+        sync: false
+      - key: BACKTEST_ONLY
+        value: "1"             # set to "0" after the backtest, to start live alerts
+      - key: PYTHONUNBUFFERED
+        value: "1"
