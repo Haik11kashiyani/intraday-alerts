@@ -1,69 +1,40 @@
 # TELEGRAM alerts + LIVE paper-trading scanner (Upstox data). Places NO orders.
-# Stock scanner + intraday BUY/SELL indicator (long only, 5-minute candles). For testing, not advice.
-# SERVER version: secrets come from environment variables, no charts.
+# Strategy "Sweep -> Shift -> Gap" (5-minute candles, buy and sell). UNTESTED until backtest10.py
+# says otherwise. For testing, not advice.
+#   1) liquidity sweep: wick beyond a swing low / yesterday's low, close back inside
+#   2) change of character (CHoCH): a candle CLOSES above the last lower high
+#   3) confirmation: that move leaves a fair value gap (FVG)
+#   4) entry: LIMIT order at the middle of the gap. Stop below the sweep low, target 2x risk
+#   Setup A also needs the sweep inside a fresh demand zone. Setup B does not.
+# Sells are the exact mirror image (the same code runs on upside-down prices).
+import csv, gzip, json, os, time
+from datetime import timedelta
+from urllib.parse import quote
 import numpy as np
 import pandas as pd
+import requests
 
 # ---------------- SETTINGS ----------------
-SYMBOL = "BLSE.NS"        # NSE symbol + .NS
-USE_FILTERS = True        # False = only the 4 basic rules
-RANGE_BARS = 12           # "sideways range" = previous 12 candles (1 hour)
-SWING_BARS = 6            # stop-loss = lowest low of last 6 candles
-RISK_RS = 500             # planned loss per trade, before charges
+SETUP = os.getenv("SETUP") or "A"   # "A" = demand/supply zone needed, "B" = no zone needed
+SWING = 3                 # swing = highest/lowest of 3 candles on each side
+CHOCH_BARS = 10           # CHoCH must come within 10 candles of the sweep
+ENTRY_BARS = 10           # unfilled limit order is cancelled after 10 candles
+STOP_BUFFER = 0.1         # stop this many ATRs beyond the sweep low
+REWARD_RISK = 2.0
+ZONE_IMPULSE = 2.0        # "strong rally" = at least 2 ATRs from the base
+ZONE_BARS = 375           # zones expire after 5 trading days
+ZONE_VISIT = 6            # sweep must come within 6 candles of the first retest
+RISK_RS = 500             # planned loss per trade, before charges (0.5% of Rs 1 lakh)
 MAX_POSITION_RS = 60000   # includes leverage
-REWARD_RISK = 1.5         # target = risk x this
-ATR_MULT = 1.2            # stop is at least this many ATRs away
-SLIPPAGE = 0.0005         # 0.05% worse price on each side
-# Extra filters
-VOL_MULT = 1.5            # volume must be 1.5x average
-FIRST_ENTRY, LAST_ENTRY, SQUARE_OFF = "09:30", "14:30", "15:05"
-MAX_TRADES_PER_DAY = 2
+SLIPPAGE = 0.0005         # 0.05% worse price on every exit
+FIRST_ENTRY, LAST_ENTRY, SQUARE_OFF = 925, 1430, 1505   # candle start times, HHMM
+MAX_TRADES_PER_DAY = 2    # all stocks together; also 1 per stock per day
 
-
-def add_indicators(df):
-    df = df.copy()
-    day = df.index.date
-    typical = (df.High + df.Low + df.Close) / 3
-    df["VWAP"] = (typical * df.Volume).groupby(day).cumsum() / df.Volume.groupby(day).cumsum()
-    df["EMA9"] = df.Close.ewm(span=9, adjust=False).mean()
-    df["EMA21"] = df.Close.ewm(span=21, adjust=False).mean()
-
-    change = df.Close.diff()
-    gain = change.clip(lower=0).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    loss = (-change.clip(upper=0)).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    df["RSI"] = 100 - 100 / (1 + gain / loss)
-
-    prev = df.Close.shift(1)
-    true_range = pd.concat([df.High - df.Low, (df.High - prev).abs(), (df.Low - prev).abs()], axis=1).max(axis=1)
-    df["ATR"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
-
-    # range and average volume use EARLIER candles of the SAME day only
-    by_day = df.groupby(day)
-    df["RangeHigh"] = by_day.High.transform(lambda s: s.shift(1).rolling(RANGE_BARS).max())
-    df["AvgVol"] = by_day.Volume.transform(lambda s: s.shift(1).rolling(RANGE_BARS).mean())
-    df["SwingLow"] = by_day.Low.transform(lambda s: s.rolling(SWING_BARS, min_periods=1).min())
-
-    # 15-minute trend: only use 15m candles that have already closed
-    c15 = df.Close.resample("15min").last().dropna()
-    up15 = (c15 > c15.ewm(span=21, adjust=False).mean()).astype(int)
-    up15.index = up15.index + pd.Timedelta("15min")
-    pos = up15.index.searchsorted(df.index + pd.Timedelta("5min"), side="right") - 1
-    df["Up15"] = np.where(pos >= 0, up15.to_numpy()[np.maximum(pos, 0)], 0).astype(bool)
-    return df
-
-
-def find_signals(df, use_filters):
-    vol_needed = df.AvgVol * (VOL_MULT if use_filters else 1.0)
-    buy = ((df.Close > df.VWAP)
-           & (df.EMA9 > df.EMA21)
-           & df.RSI.between(50, 70)
-           & (df.Close > df.RangeHigh)
-           & (df.Volume > vol_needed))
-    if use_filters:
-        t = df.index.strftime("%H:%M")
-        buy &= df.Up15 & (t >= FIRST_ENTRY) & (t <= LAST_ENTRY)
-    return buy
-
+WATCHLIST = """RELIANCE HDFCBANK ICICIBANK SBIN AXISBANK KOTAKBANK INFY TCS HCLTECH WIPRO
+ITC LT BHARTIARTL MARUTI M&M SUNPHARMA CIPLA DRREDDY TATASTEEL JSWSTEEL HINDALCO VEDL
+NTPC POWERGRID ONGC COALINDIA BPCL IOC ADANIENT ADANIPORTS BAJFINANCE TITAN ASIANPAINT
+HINDUNILVR BEL HAL PNB BANKBARODA CANBK TATAPOWER DLF IRCTC RECLTD PFC SAIL BHEL
+INDIGO TRENT BLSE""".split()
 
 def charges(buy_value, sell_value):
     """Approximate Groww intraday NSE charges. Verify with your contract note."""
@@ -75,154 +46,187 @@ def charges(buy_value, sell_value):
     return brokerage + exchange + sebi_ipft + gst + 0.00025 * sell_value + 0.00003 * buy_value
 
 
-def backtest(df, use_filters):
-    signal = find_signals(df, use_filters).to_numpy()
-    times = df.index.strftime("%H:%M")
-    dates = df.index.date
-    trades, pos, count = [], None, {}
-
-    for i in range(1, len(df)):
-        row, d = df.iloc[i], dates[i]
-
-        # enter at the NEXT candle's open after a signal
-        if (pos is None and signal[i - 1] and dates[i - 1] == d and times[i] < SQUARE_OFF
-                and (not use_filters or count.get(d, 0) < MAX_TRADES_PER_DAY)):
-            entry = row.Open * (1 + SLIPPAGE)
-            stop = min(df.SwingLow.iloc[i - 1], entry - ATR_MULT * df.ATR.iloc[i - 1])
-            risk = entry - stop
-            if risk > 0:
-                qty = int(min(RISK_RS / risk, MAX_POSITION_RS / entry))
-                if qty > 0:
-                    pos = dict(time=df.index[i], entry=entry, stop=stop,
-                               target=entry + REWARD_RISK * risk, qty=qty)
-                    count[d] = count.get(d, 0) + 1
-
-        if pos is None:
-            continue
-
-        price = reason = None
-        last_bar_of_day = i + 1 < len(df) and dates[i + 1] != d
-        if row.Low <= pos["stop"]:          # if stop and target both hit, assume stop
-            price, reason = min(row.Open, pos["stop"]), "STOP"
-        elif row.High >= pos["target"]:
-            price, reason = pos["target"], "TARGET"
-        elif times[i] >= SQUARE_OFF or last_bar_of_day:
-            price, reason = row.Close, "TIME"
-
-        if price is not None:
-            exit_price = price * (1 - SLIPPAGE)
-            q = pos["qty"]
-            net = (exit_price - pos["entry"]) * q - charges(pos["entry"] * q, exit_price * q)
-            trades.append({**pos, "exit_time": df.index[i], "exit": exit_price,
-                           "reason": reason, "net": net})
-            pos = None
-
-    return pd.DataFrame(trades), pos
+def add_indicators(df):
+    df = df.copy()
+    prev = df.Close.shift(1)
+    true_range = pd.concat([df.High - df.Low, (df.High - prev).abs(), (df.Low - prev).abs()], axis=1).max(axis=1)
+    df["ATR"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
+    return df
 
 
-def report(name, trades):
-    if trades.empty:
-        print(f"{name}: no trades")
-        return
-    wins = (trades.net > 0).mean() * 100
-    equity = trades.net.cumsum()
-    worst = (equity - equity.cummax().clip(lower=0)).min()
-    print(f"{name}: {len(trades)} trades | win rate {wins:.0f}% | "
-          f"net Rs {trades.net.sum():,.0f} | avg Rs {trades.net.mean():,.0f} | "
-          f"worst drawdown Rs {worst:,.0f}")
+def arrays_of(df):
+    """Plain lists (fast). Key -1 is the same chart upside down, used for sells."""
+    if "ATR" not in df:
+        df = add_indicators(df)
+    o, h, l, c = (df[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
+    common = dict(atr=df.ATR.tolist(), times=df.index,
+                  hhmm=(df.index.hour * 100 + df.index.minute).tolist(),
+                  day=np.array(df.index.date).tolist())
+    return {1: dict(o=o.tolist(), h=h.tolist(), l=l.tolist(), c=c.tolist(), **common),
+            -1: dict(o=(-o).tolist(), h=(-l).tolist(), l=(-h).tolist(), c=(-c).tolist(), **common)}
 
 
-def status(df, open_pos):
-    r = df.iloc[-1]
-    print(f"\nLast closed candle: {df.index[-1]:%d %b %H:%M}  close Rs {r.Close:.2f}")
-    for label, ok in [("Above VWAP", r.Close > r.VWAP),
-                      ("EMA9 > EMA21", r.EMA9 > r.EMA21),
-                      ("RSI 50-70", 50 <= r.RSI <= 70),
-                      ("Volume breakout", r.Close > r.RangeHigh and
-                       r.Volume > r.AvgVol * (VOL_MULT if USE_FILTERS else 1))]:
-        print(f"  {'YES' if ok else 'no '}  {label}")
-    if open_pos:
-        print(f"Test position open: stop {open_pos['stop']:.2f}, target {open_pos['target']:.2f}")
+def find_orders(a, side, symbol=""):
+    """Walk forward candle by candle. Candle i only ever sees candles up to i."""
+    o, h, l, c, atr, day, hhmm = (a[k] for k in ("o", "h", "l", "c", "atr", "day", "hhmm"))
+    orders, highs, levels, zones = [], [], [], []
+    sweep, start = None, 0
+    for i in range(len(c)):
+        if i and day[i] != day[i - 1]:
+            levels = [min(l[start:i])]              # yesterday's low
+            start, sweep = i, None
+
+        # zones: retire broken or old ones, mark the first retest
+        zones = [z for z in zones if c[i] >= z["low"] and i - z["born"] <= ZONE_BARS]
+        for z in zones:
+            if z["touch"] is None and l[i] <= z["high"]:
+                z["touch"] = i
+
+        # break of structure by a strong rally creates a demand zone
+        if highs and not highs[-1]["broken"] and c[i] > highs[-1]["price"]:
+            highs[-1]["broken"] = True
+            first = highs[-1]["at"]
+            low_at = min(range(first, i + 1), key=l.__getitem__)
+            if c[i] - l[low_at] >= ZONE_IMPULSE * atr[i]:
+                for b in range(low_at, max(low_at - 6, -1), -1):
+                    if c[b] < o[b]:                 # last down candle before the rally
+                        zones.append(dict(low=min(l[b], l[low_at]), high=h[b], born=i, touch=None))
+                        break
+
+        # liquidity sweep
+        taken = [x for x in levels if l[i] < x]
+        levels = [x for x in levels if l[i] >= x]
+        if (any(c[i] > x for x in taken) and len(highs) >= 2
+                and highs[-1]["price"] < highs[-2]["price"]          # it is a LOWER high
+                and highs[-1]["price"] > c[i] and i - highs[-1]["at"] <= 75):
+            in_zone = any(z["born"] < i and z["touch"] is not None and i - z["touch"] <= ZONE_VISIT
+                          and l[i] <= z["high"] and c[i] >= z["low"] for z in zones)
+            sweep = dict(at=i, low=l[i], lh=highs[-1]["price"], choch=None,
+                         zone=in_zone or bool(sweep and sweep["zone"]))
+        elif sweep:
+            if c[i] < sweep["low"]:
+                sweep = None
+            elif sweep["choch"] is None:
+                if c[i] > sweep["lh"]:
+                    sweep["choch"] = i
+                elif i - sweep["at"] >= CHOCH_BARS:
+                    sweep = None
+
+        # confirmation: a fair value gap inside the up-move (may complete 1 candle after CHoCH)
+        if sweep and sweep["choch"] is not None:
+            gap = next((k for k in range(i, sweep["at"] + 1, -1) if l[k] > h[k - 2]), None)
+            if gap is not None:
+                entry = (h[gap - 2] + l[gap]) / 2
+                stop = sweep["low"] - STOP_BUFFER * atr[i]
+                if c[i] > entry > stop and FIRST_ENTRY <= hhmm[i] < LAST_ENTRY:
+                    orders.append(dict(symbol=symbol, side=side, at=i, time=a["times"][i], entry=entry,
+                                       stop=stop, target=entry + REWARD_RISK * (entry - stop),
+                                       zone=sweep["zone"]))
+                sweep = None
+            elif i > sweep["choch"]:
+                sweep = None
+
+        # confirm swings only AFTER the candles on the right have closed
+        p = i - SWING
+        if p >= SWING:
+            if h[p] > max(h[p - SWING:p]) and h[p] >= max(h[p + 1:i + 1]):
+                highs.append(dict(price=h[p], at=p, broken=False))
+                del highs[:-2]
+            if p >= start and l[p] < min(l[p - SWING:p]) and l[p] <= min(l[p + 1:i + 1]):
+                levels.append(l[p])
+    return orders
 
 
-# ---------------- STOCK SCANNER ----------------
-# Edit this list freely. Symbols that fail to download are skipped.
-WATCHLIST = """RELIANCE HDFCBANK ICICIBANK SBIN AXISBANK KOTAKBANK INFY TCS HCLTECH WIPRO
-ITC LT BHARTIARTL MARUTI M&M SUNPHARMA CIPLA DRREDDY TATASTEEL JSWSTEEL HINDALCO VEDL
-NTPC POWERGRID ONGC COALINDIA BPCL IOC ADANIENT ADANIPORTS BAJFINANCE TITAN ASIANPAINT
-HINDUNILVR BEL HAL PNB BANKBARODA CANBK TATAPOWER DLF IRCTC RECLTD PFC SAIL BHEL
-INDIGO TRENT BLSE""".split()
-
-PICK_TIME = "10:00"     # stocks are chosen using data up to this time only
-TOP_N = 3
-LOOKBACK = 10           # days used for averages
-MIN_VALUE_CR = 100      # average daily traded value, Rs crore (liquidity)
-PRICE_RANGE = (100, 5000)
-RANGE_PCT = (1.5, 6.0)  # average daily high-low range, %
-MIN_RVOL = 1.3          # today's volume vs usual volume by PICK_TIME
-MAX_MOVE = 4.0          # skip stocks already up more than this %
-
-
-def morning_stats(df):
-    """One row per day. Averages use PREVIOUS days only."""
-    day = df.index.date
-    early = df[df.index.strftime("%H:%M") < PICK_TIME]
-    g, e = df.groupby(day), early.groupby(early.index.date)
-    daily = pd.DataFrame({"close": g.Close.last(),
-                          "range": (g.High.max() - g.Low.min()) / g.Close.last() * 100,
-                          "value": (df.Close * df.Volume).groupby(day).sum() / 1e7})
-    s = pd.DataFrame(index=daily.index)
-    s["price"] = e.Close.last()
-    s["move"] = (s.price / daily.close.shift(1) - 1) * 100
-    early_vol = e.Volume.sum().reindex(daily.index)
-    s["rvol"] = early_vol / early_vol.shift(1).rolling(LOOKBACK, min_periods=LOOKBACK).mean()
-    s["range"] = daily["range"].shift(1).rolling(LOOKBACK).mean()
-    s["value"] = daily.value.shift(1).rolling(LOOKBACK).mean()
-    typical = (early.High + early.Low + early.Close) / 3
-    vwap = (typical * early.Volume).groupby(early.index.date).sum() / e.Volume.sum()
-    s["above_vwap"] = s.price > vwap.reindex(s.index)
-    return s
+def resolve(a, order, complete=True):
+    """What happened to one order. complete=False while the day is still running."""
+    at, entry = order["at"], order["entry"]
+    o, h, l, c, hhmm, day = (a[k] for k in ("o", "h", "l", "c", "hhmm", "day"))
+    qty = int(min(RISK_RS / (entry - order["stop"]), MAX_POSITION_RS / abs(entry)))
+    out = dict(order, qty=qty, state="PENDING", fill_time=None, exit_time=None)
+    if qty < 1:
+        return dict(out, state="CANCELLED", exit_time=order["time"])
+    fill, j = None, at + 1
+    while j < len(c) and day[j] == day[at]:
+        if fill is None:
+            if j - at > ENTRY_BARS or hhmm[j] >= LAST_ENTRY:
+                return dict(out, state="CANCELLED", exit_time=a["times"][j])
+            if l[j] < entry:                # price must trade THROUGH the limit
+                fill = min(o[j], entry)
+                out.update(state="OPEN", fill_time=a["times"][j])
+                filled_at = j
+        if fill is not None:
+            price = why = None
+            if l[j] <= order["stop"]:       # stop and target in one candle: assume stop
+                price, why = (min(o[j], order["stop"]) if j > filled_at else min(fill, order["stop"])), "STOP"
+            elif j > filled_at and h[j] >= order["target"]:
+                price, why = order["target"], "TARGET"
+            elif hhmm[j] >= SQUARE_OFF:
+                price, why = c[j], "TIME"
+            if price is not None:
+                return close(out, a, j, fill, price, why)
+        j += 1
+    if not complete:
+        return out
+    if fill is None:
+        return dict(out, state="CANCELLED", exit_time=a["times"][j - 1])
+    return close(out, a, j - 1, fill, c[j - 1], "TIME")
 
 
-def pick(stats, nifty_move, day):
+def close(out, a, j, fill, price, why):
+    qty, side = out["qty"], out["side"]
+    exit_price = price - abs(price) * SLIPPAGE
+    buy, sell = (fill, exit_price) if side > 0 else (-exit_price, -fill)
+    cost = charges(buy * qty, sell * qty)
+    gross = (exit_price - fill) * qty
+    out.update(state="CLOSED", exit_time=a["times"][j], reason=why, fill=side * fill,
+               exit=side * exit_price, gross=gross, charges=cost, net=gross - cost,
+               risk_rs=(out["entry"] - out["stop"]) * qty)
+    return out
+
+
+def all_trades(data, first_day=None):
+    """Every order for every stock, resolved. No portfolio limit yet."""
     rows = []
-    for symbol, table in stats.items():
-        if day not in table.index:
-            continue
-        r = table.loc[day]
-        strength = r.move - nifty_move.get(day, np.nan)
-        if (r.value >= MIN_VALUE_CR and PRICE_RANGE[0] <= r.price <= PRICE_RANGE[1]
-                and RANGE_PCT[0] <= r["range"] <= RANGE_PCT[1] and r.rvol >= MIN_RVOL
-                and 0 < r.move <= MAX_MOVE and strength > 0 and r.above_vwap):
-            # score: unusual volume + beating the Nifty
-            score = min(r.rvol, 5) + strength
-            rows.append((score, symbol, round(r.rvol, 1), round(r.move, 2), round(strength, 2)))
-    return sorted(rows, reverse=True)[:TOP_N]
+    for symbol, df in data.items():
+        both = arrays_of(df)
+        for side, a in both.items():
+            rows += [resolve(a, x) for x in find_orders(a, side, symbol)
+                     if first_day is None or x["time"].date() >= first_day]
+    return rows
 
 
-def one_at_a_time(trades):
-    """Your money can only be in one trade at once; max trades apply per day."""
-    kept, free_at, count = [], None, {}
-    for t in sorted(trades, key=lambda t: t["time"]):
+def portfolio(rows, setup):
+    """One order or position at a time, 2 filled trades a day, 1 per stock per day."""
+    kept, free_at, count, traded = [], None, {}, set()
+    for t in sorted(rows, key=lambda t: (t["time"], t["symbol"], t["side"])):
         d = t["time"].date()
-        if (free_at is None or t["time"] > free_at) and count.get(d, 0) < MAX_TRADES_PER_DAY:
+        if ((setup == "A" and not t["zone"]) or (free_at is not None and t["time"] <= free_at)
+                or count.get(d, 0) >= MAX_TRADES_PER_DAY or (d, t["symbol"]) in traded):
+            continue
+        free_at = t["exit_time"]
+        if t["state"] == "CLOSED":
             kept.append(t)
-            free_at, count[d] = t["exit_time"], count.get(d, 0) + 1
+            count[d] = count.get(d, 0) + 1
+            traded.add((d, t["symbol"]))
     return pd.DataFrame(kept)
 
 
-import contextlib, csv, gzip, io, json, os, time
-from datetime import timedelta
-from urllib.parse import quote
-import requests
+def summary(name, t):
+    if t.empty:
+        return f"{name}: no trades"
+    wins, losses = t.net[t.net > 0].sum(), -t.net[t.net <= 0].sum()
+    equity = t.net.cumsum()
+    worst = (equity - equity.cummax().clip(lower=0)).min()
+    pf = wins / losses if losses > 0 else float("inf")
+    return (f"{name}: {len(t)} trades, win {(t.net > 0).mean() * 100:.0f}%, net Rs {t.net.sum():,.0f}, "
+            f"PF {pf:.2f}, max DD Rs {worst:,.0f}")
+
 
 API = "https://api.upstox.com/v3/historical-candle"
-NIFTY_KEY = "NSE_INDEX|Nifty 50"
 HEADERS = {"Accept": "application/json"}
 
 
 TG = {}
-EARLY_GAP = 0.003        # heads-up when price is within 0.3% of the breakout level
 
 
 def send(text):
@@ -265,38 +269,12 @@ def send_trade_file():
         print("Could not send the trade file")
 
 
-def early_alert(data, symbols, sent):
-    """GET READY message: everything is in place except the breakout itself."""
-    for s in symbols:
-        df = add_indicators(data[s])
-        r, last = df.iloc[-1], df.index[-1]
-        today = df[df.index.date == last.date()].tail(RANGE_BARS)
-        end = last + pd.Timedelta("5min")
-        if len(today) < RANGE_BARS or now_ist() - end >= pd.Timedelta("3min"):
-            continue
-        trigger = today.High.max()
-        ready = (r.Close > r.VWAP and r.EMA9 > r.EMA21 and 50 <= r.RSI <= 70
-                 and trigger * (1 - EARLY_GAP) <= r.Close <= trigger)
-        if USE_FILTERS:
-            ready = ready and r.Up15 and FIRST_ENTRY <= end.strftime("%H:%M") <= LAST_ENTRY
-        key = (s, last.hour)          # at most one heads-up per stock per hour
-        if ready and key not in sent:
-            sent.add(key)
-            volume = today.Volume.mean() * (VOL_MULT if USE_FILTERS else 1)
-            send(f"GET READY: {s} (do NOT buy yet)\n"
-                 f"Now Rs {r.Close:.2f}\n"
-                 f"Buy signal only if a 5-min candle CLOSES above Rs {trigger:.2f}\n"
-                 f"with volume above {volume:,.0f}\n"
-                 f"Wait for the BUY message.")
-
-
 def instrument_keys():
     url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
     rows = json.loads(gzip.decompress(requests.get(url, timeout=60).content))
     keys = {r["trading_symbol"]: r["instrument_key"] for r in rows
             if r.get("segment") == "NSE_EQ" and r.get("instrument_type") == "EQ"}
     out = {s: keys[s] for s in WATCHLIST if s in keys}
-    out["^NSEI"] = NIFTY_KEY
     return out
 
 
@@ -339,34 +317,6 @@ def refresh(data, keys, symbols):
         data[s] = df[~df.index.duplicated(keep="last")]
 
 
-def prepare(data):
-    nifty = data["^NSEI"]
-    n_close = nifty.Close.groupby(nifty.index.date).last()
-    n_early = nifty[nifty.index.strftime("%H:%M") < PICK_TIME].Close
-    move = (n_early.groupby(n_early.index.date).last() / n_close.shift(1) - 1) * 100
-    stats = {s: morning_stats(df) for s, df in data.items() if s != "^NSEI" and len(df)}
-    return stats, move, sorted(set(nifty.index.date))
-
-
-def compare_ratios(data):
-    """Same past picks, different reward:risk. Includes charges and slippage."""
-    global REWARD_RISK
-    stats, move, days = prepare(data)
-    picks = {d: [p[1] for p in pick(stats, move, d)] for d in days}
-    ind = {s: add_indicators(data[s]) for s in {s for p in picks.values() for s in p}}
-    chosen_ratio = REWARD_RISK
-    print("\nPast results by reward:risk")
-    for ratio in (1.0, 1.5, 2.0, 2.5):
-        REWARD_RISK = ratio
-        rows = []
-        for s, df in ind.items():
-            trades, _ = backtest(df, USE_FILTERS)
-            rows += [{**t, "symbol": s} for t in trades.to_dict("records")
-                     if s in picks[t["time"].date()]]
-        report(f"  1:{ratio}", one_at_a_time(rows))
-    REWARD_RISK = chosen_ratio
-
-
 def log(*row):
     new = not os.path.exists("paper_trades.csv")
     with open("paper_trades.csv", "a", newline="") as f:
@@ -376,115 +326,122 @@ def log(*row):
         w.writerow(row)
 
 
-def check_exit(pos, df):
-    """Walk through candles that closed after the last check."""
-    for t, row in df[df.index > pos["last"]].iterrows():
-        pos["last"] = t
-        price = None
-        if row.Low <= pos["stop"]:
-            price, why = min(row.Open, pos["stop"]), "STOP"
-        elif row.High >= pos["target"]:
-            price, why = pos["target"], "TARGET"
-        elif t.strftime("%H:%M") >= SQUARE_OFF:
-            price, why = row.Close, "TIME"
-        if price is not None:
-            exit_price, q = price * (1 - SLIPPAGE), pos["qty"]
-            net = (exit_price - pos["entry"]) * q - charges(pos["entry"] * q, exit_price * q)
-            send(f"SELL / EXIT: {pos['symbol']} ({why})\n"
-                 f"Time {now_ist():%H:%M} | price near Rs {exit_price:.2f} | qty {q}\n"
-                 f"Result about Rs {net:,.0f} after charges\n"
-                 f"If your Groww stop-loss or target already filled, do nothing. "
-                 f"Otherwise exit and cancel the other order.")
-            log(now_ist(), pos["symbol"], f"SELL {why}", round(exit_price, 2), q, "", "", round(net))
-            return True
-    return False
+def message(t, event):
+    s, buy = t["symbol"], t["side"] > 0
+    entry, stop, target = (abs(t[k]) for k in ("entry", "stop", "target"))
+    if event == "NEW":
+        until = t["time"] + pd.Timedelta(minutes=5 * (ENTRY_BARS + 1))
+        until = min(until, t["time"].replace(hour=LAST_ENTRY // 100, minute=LAST_ENTRY % 100))
+        risk = abs(entry - stop) * t["qty"]
+        return (f"{'BUY' if buy else 'SELL (short)'} LIMIT order: {s} (NSE, Intraday), setup {SETUP}\n"
+                f"Limit Rs {entry:.2f}, qty {t['qty']}\n"
+                f"Stop-loss Rs {stop:.2f} (risk about Rs {risk:,.0f} + charges)\n"
+                f"Target Rs {target:.2f}\n"
+                f"Cancel if not filled by {until:%H:%M}. Exit by 15:10.\n"
+                f"Why: liquidity sweep, CHoCH, FVG{', zone' if t['zone'] else ''}")
+    if event == "OPEN":
+        return f"FILLED: {s} at about Rs {entry:.2f}. Set stop Rs {stop:.2f} and target Rs {target:.2f} now."
+    if event == "CANCELLED":
+        return f"CANCEL the {s} limit order: it did not fill in time."
+    return (f"EXIT: {s} ({t['reason']}) near Rs {abs(t['exit']):.2f}, about Rs {t['net']:,.0f} after charges.\n"
+            f"If Groww already filled your stop or target, do nothing. Otherwise exit now and cancel "
+            f"the other order.")
 
 
-def look_for_buy(data, symbols):
-    for s in symbols:
-        df = add_indicators(data[s])
-        last = df.index[-1]
-        fresh = now_ist() - (last + pd.Timedelta("5min")) < pd.Timedelta("3min")
-        if not (fresh and last.strftime("%H:%M") < SQUARE_OFF and find_signals(df, USE_FILTERS).iloc[-1]):
+def step(data, book, now):
+    """One 5-minute check. book keeps today's alerted orders."""
+    last_start = now.floor("5min") - pd.Timedelta("5min")
+    day_over = last_start.hour * 100 + last_start.minute >= SQUARE_OFF
+    cache = {}
+
+    def arrays(s):
+        if s not in cache:
+            cache[s] = arrays_of(data[s])
+        return cache[s]
+
+    def update(item):
+        a = arrays(item["symbol"])[item["side"]]
+        i = a["times"].get_loc(item["time"])
+        t = resolve(a, dict(item["order"], at=i), complete=day_over)
+        if t["state"] != item["state"]:
+            if t["fill_time"] is not None and item["state"] == "PENDING":
+                send(message(t, "OPEN"))
+                log(now, t["symbol"], "FILLED", round(abs(t["entry"]), 2), t["qty"],
+                    round(abs(t["stop"]), 2), round(abs(t["target"]), 2), "")
+            if t["state"] == "CANCELLED":
+                send(message(t, "CANCELLED"))
+            if t["state"] == "CLOSED":
+                send(message(t, "CLOSED"))
+                log(now, t["symbol"], "EXIT " + t["reason"], round(abs(t["exit"]), 2), t["qty"],
+                    "", "", round(t["net"]))
+            item["state"] = t["state"]
+
+    for item in book:
+        if item["state"] in ("PENDING", "OPEN"):
+            update(item)
+    busy = any(x["state"] in ("PENDING", "OPEN") for x in book)
+    filled = sum(x["state"] == "CLOSED" for x in book)
+    if busy or filled >= MAX_TRADES_PER_DAY:
+        return
+    done = {x["symbol"] for x in book if x["state"] == "CLOSED"}
+    for s in sorted(data):
+        if s in done or data[s].index[-1] != last_start:
             continue
-        entry = df.Close.iloc[-1] * (1 + SLIPPAGE)
-        stop = min(df.SwingLow.iloc[-1], entry - ATR_MULT * df.ATR.iloc[-1])
-        risk = entry - stop
-        qty = int(min(RISK_RS / risk, MAX_POSITION_RS / entry))
-        if qty < 1:
-            continue
-        target = entry + REWARD_RISK * risk
-        r = df.iloc[-1]
-        loss = risk * qty + charges(entry * qty, stop * qty)
-        gain = (target - entry) * qty - charges(entry * qty, target * qty)
-        send(f"BUY: {s} (NSE, Intraday)\n"
-             f"Time {now_ist():%H:%M}\n"
-             f"Buy near Rs {entry:.2f} (SKIP if above Rs {entry + 0.25 * risk:.2f})\n"
-             f"Qty {qty} (value about Rs {entry * qty:,.0f})\n"
-             f"Stop-loss Rs {stop:.2f} -> lose about Rs {loss:,.0f}\n"
-             f"Target Rs {target:.2f} -> make about Rs {gain:,.0f}\n"
-             f"Why: above VWAP, EMA9 > EMA21, RSI {r.RSI:.0f}, breakout above "
-             f"Rs {r.RangeHigh:.2f} on {r.Volume / r.AvgVol:.1f}x volume\n"
-             f"Exit by {SQUARE_OFF}. Set SL and target in Groww immediately.")
-        log(now_ist(), s, "BUY", round(entry, 2), qty, round(stop, 2), round(target, 2), "")
-        return dict(symbol=s, entry=entry, stop=stop, target=target, qty=qty, last=last)
-    return None
+        for side, a in arrays(s).items():
+            for x in find_orders(a, side, s):
+                if x["time"] != last_start or (SETUP == "A" and not x["zone"]):
+                    continue
+                t = resolve(a, x, complete=False)
+                if t["state"] == "PENDING":
+                    send(message(t, "NEW"))
+                    book.append(dict(symbol=s, side=side, time=x["time"], order=x, state="PENDING"))
+                    return
+
+
+def recent_results(data):
+    out = ["Recent history (about 2 months, too short to judge anything)", "After charges + slippage"]
+    rows = all_trades(data)
+    out += [summary(f"Setup {s}", portfolio(rows, s)) for s in ("A", "B")]
+    return "\n".join(out)
 
 
 def main():
-    global FIRST_ENTRY
-    FIRST_ENTRY = PICK_TIME
-    token = os.getenv("UPSTOX_TOKEN", "").strip()
-    HEADERS["Authorization"] = f"Bearer {token}"
+    HEADERS["Authorization"] = f"Bearer {os.getenv('UPSTOX_TOKEN', '').strip()}"
     setup_telegram()
     keys = instrument_keys()
-    print(f"Loading history for {len(keys) - 1} stocks (about a minute)...")
+    print(f"Loading history for {len(keys)} stocks (about a minute)...")
     data = {s: history(k) for s, k in keys.items()}
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
-        compare_ratios(data)
-    print(buffer.getvalue())
     if os.getenv("BACKTEST_ONLY") == "1":
-        send(buffer.getvalue().strip())
+        text = recent_results(data)
+        print(text)
+        send(text)
         return
 
     today = now_ist().date()
     if now_ist().weekday() >= 5:
         print("Weekend: market closed.")
         return
-    while now_ist().strftime("%H:%M") < PICK_TIME:
-        print(f"Waiting for {PICK_TIME}... {now_ist():%H:%M}")
-        time.sleep(60)
     if now_ist().strftime("%H:%M") >= "15:30":
         print("Market is closed for today.")
         return
-
+    while now_ist().strftime("%H:%M") < "09:30":
+        time.sleep(30)
     refresh(data, keys, list(keys))
-    if data["^NSEI"].index[-1].date() != today:
+    if not any(df.index[-1].date() == today for df in data.values()):
         print("No candles today. Market holiday?")
         return
-    stats, move, _ = prepare(data)
-    top = [p[1] for p in pick(stats, move, today)]
-    if not top:
-        send("No stock passes today. No trade is also a decision.")
-        return
-    send(f"Today's watch: {', '.join(top)} | reward:risk 1:{REWARD_RISK}")
-    pos, taken, warned = None, 0, set()
+    send(f"Scanning {len(keys)} stocks, setup {SETUP}, reward:risk 1:{REWARD_RISK:g}")
+    book = []
     while True:
-        if pos and check_exit(pos, data[pos["symbol"]]):
-            pos = None
-        elif pos is None and taken < MAX_TRADES_PER_DAY:
-            pos = look_for_buy(data, top)
-            taken += pos is not None
-            if pos is None:
-                early_alert(data, top, warned)
+        step(data, book, now_ist())
         now = now_ist()
-        if now.strftime("%H:%M") >= "15:15" or (pos is None and taken >= MAX_TRADES_PER_DAY):
+        filled = sum(x["state"] == "CLOSED" for x in book)
+        if now.strftime("%H:%M") >= "15:15" or filled >= MAX_TRADES_PER_DAY:
             break
-        wait = 300 - (now.minute % 5 * 60 + now.second) + 15
-        print(f"{now:%H:%M} watching" + (f" {pos['symbol']}" if pos else "") + "...")
+        wait = 300 - (now.minute % 5 * 60 + now.second) + 10
+        print(f"{now:%H:%M} watching...")
         time.sleep(wait)
-        refresh(data, keys, [pos["symbol"]] if pos else top)
+        refresh(data, keys, list(keys))
     send("Done for today.")
     send_trade_file()
 
@@ -493,5 +450,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        send(f"Scanner stopped with an error: {type(e).__name__}. Check the Render logs.")
+        send(f"Scanner stopped with an error: {type(e).__name__}. Check the run logs.")
         raise

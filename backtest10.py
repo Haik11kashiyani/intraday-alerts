@@ -1,7 +1,9 @@
-# Long backtest on REAL data, same rules as alerts.py.
+# Long backtest of Sweep -> Shift -> Gap on REAL data, same code as alerts.py.
 # 2015 onwards: public Kaggle dataset (unofficial). Later dates: your Upstox API.
+#   PERIOD=tune   2015-2021, setups A and B side by side. Choose your settings here.
+#   PERIOD=final  2022 onwards, only the setup in SETUP. Run it ONCE.
 import glob, os, time
-from datetime import timedelta
+from datetime import date, timedelta
 from urllib.parse import quote
 import numpy as np
 import pandas as pd
@@ -10,6 +12,8 @@ import alerts as A
 
 DATASET = "debashis74017/stock-market-data-nifty-100-stocks-5-min-data"
 COLS = ["Open", "High", "Low", "Close", "Volume"]
+PERIOD = os.getenv("PERIOD") or "tune"
+SPLIT = date(2022, 1, 1)
 
 
 def load_kaggle(symbols):
@@ -20,7 +24,6 @@ def load_kaggle(symbols):
     files = glob.glob(os.path.join(folder, "**", "*.csv"), recursive=True)
     by_name = {os.path.basename(f)[:-4].split("_")[0].strip().upper(): f for f in files}
     wanted = {s: s for s in symbols}
-    wanted["^NSEI"] = "NIFTY 50"
     out = {}
     for key, name in wanted.items():
         if name not in by_name:
@@ -36,7 +39,7 @@ def load_kaggle(symbols):
             df["Volume"] = 0.0
         df = df[COLS].astype(float).dropna().sort_index().between_time("09:15", "15:25")
         out[key] = df[~df.index.duplicated()]
-    if "^NSEI" not in out or len(out) < 10:
+    if len(out) < 10:
         raise SystemExit(f"Could not match the files. Found: {sorted(by_name)[:120]}")
     return out
 
@@ -80,67 +83,6 @@ def top_up(data):
         print(f"{s}: {data[s].index[0]:%Y-%m} to {data[s].index[-1]:%Y-%m}")
 
 
-def day_arrays(df, signal):
-    """Split one stock's indicator table into per-day arrays (fast)."""
-    cols = [df[c].to_numpy() for c in ("Open", "High", "Low", "Close", "SwingLow", "ATR")]
-    hhmm = (df.index.hour * 100 + df.index.minute).to_numpy()
-    dates = np.array(df.index.date)
-    edges = np.r_[0, np.flatnonzero(dates[1:] != dates[:-1]) + 1, len(df)]
-    return {dates[a]: (df.index[a:b], hhmm[a:b], signal[a:b], *[c[a:b] for c in cols])
-            for a, b in zip(edges[:-1], edges[1:])}
-
-
-def day_trades(arrays, symbol, ratio):
-    """Same entry and exit logic as alerts.backtest, for one stock on one day."""
-    times, hhmm, signal, o, h, l, c, swing, atr = arrays
-    square_off = int(A.SQUARE_OFF.replace(":", ""))
-    trades, pos, best = [], None, 0.0
-    for i in range(1, len(o)):
-        if pos is None and signal[i - 1] and hhmm[i] < square_off and len(trades) < A.MAX_TRADES_PER_DAY:
-            entry = o[i] * (1 + A.SLIPPAGE)
-            stop = min(swing[i - 1], entry - A.ATR_MULT * atr[i - 1])
-            risk = entry - stop
-            if risk > 0:
-                qty = int(min(A.RISK_RS / risk, A.MAX_POSITION_RS / entry))
-                if qty > 0:
-                    pos = (i, entry, stop, entry + ratio * risk, qty)
-                    best = entry
-        if pos is None:
-            continue
-        start, entry, stop, target, qty = pos
-        price = reason = None
-        if l[i] <= stop:
-            price, reason = min(o[i], stop), "STOP"
-        elif h[i] >= target:
-            price, reason = target, "TARGET"
-        elif hhmm[i] >= square_off or i == len(o) - 1:
-            price, reason = c[i], "TIME"
-        if reason != "STOP":
-            best = max(best, h[i])
-        if price is not None:
-            exit_price = price * (1 - A.SLIPPAGE)
-            cost = A.charges(entry * qty, exit_price * qty)
-            trades.append(dict(symbol=symbol, time=times[start], entry=entry, stop=stop,
-                               target=target, qty=qty, exit_time=times[i], exit=exit_price,
-                               reason=reason, charges=cost,
-                               net=(exit_price - entry) * qty - cost,
-                               gross=(price - o[start]) * qty,
-                               slip=(entry - o[start] + price - exit_price) * qty,
-                               risk_rs=(entry - stop) * qty,
-                               mfe_r=(best - entry) / (entry - stop)))
-            pos = None
-    return trades
-
-
-def line(name, t):
-    if t.empty:
-        return f"{name}: no trades"
-    equity = t.net.cumsum()
-    worst = (equity - equity.cummax().clip(lower=0)).min()
-    return (f"{name}: {len(t)} tr, win {(t.net > 0).mean() * 100:.0f}%, "
-            f"net Rs {t.net.sum():,.0f}, max DD Rs {worst:,.0f}")
-
-
 def send_file(path):
     try:
         with open(path, "rb") as f:
@@ -151,121 +93,93 @@ def send_file(path):
         print("Could not send the file")
 
 
-def run(data):
-    A.FIRST_ENTRY = A.PICK_TIME
-    stats, move, days = A.prepare(data)
-    picks = {d: [p[1] for p in A.pick(stats, move, d)] for d in days}
-    symbols = sorted(s for s in data if s != "^NSEI")
-    results = {}
-    arrays = {True: {}, False: {}}
-    for s in symbols:
-        ind = A.add_indicators(data[s])
-        for filters in (True, False):
-            arrays[filters][s] = day_arrays(ind, A.find_signals(ind, filters).to_numpy())
-
-    for name, ratio, filters in [("1:1", 1.0, True), ("1:1.5", 1.5, True), ("1:2", 2.0, True),
-                                 ("1:2.5", 2.5, True), ("4 rules only 1:1.5", 1.5, False)]:
-        rows = []
-        for d, chosen in picks.items():
-            for s in chosen:
-                if d in arrays[filters][s]:
-                    rows += day_trades(arrays[filters][s][d], s, ratio)
-        results[name] = A.one_at_a_time(rows)
-    return days, results, picks, arrays[True]
-
-
-def collect(arrays, choose, ratio=1.5, signal_of=None):
-    """All trades (no money limit) for chosen stock-days, for fair comparison."""
-    rows = []
-    for d, stocks in choose.items():
-        for s in stocks:
-            if d not in arrays[s]:
-                continue
-            day = arrays[s][d]
-            if signal_of:
-                day = day[:2] + (signal_of(day),) + day[3:]
-            rows += day_trades(day, s, ratio)
+def random_control(data, taken, seed=1):
+    """Same stock, day, side, stop size and target, but a RANDOM entry time."""
+    rng, rows, cache = np.random.default_rng(seed), [], {}
+    for t in taken.to_dict("records"):
+        s = t["symbol"]
+        if s not in cache:
+            cache[s] = A.arrays_of(data[s])
+        a = cache[s][t["side"]]
+        day = t["time"].date()
+        i = a["times"].get_loc(t["time"])
+        lo, hi = i, i
+        while lo > 0 and a["day"][lo - 1] == day:
+            lo -= 1
+        while hi + 1 < len(a["day"]) and a["day"][hi + 1] == day:
+            hi += 1
+        ok = [k for k in range(lo, hi + 1) if A.FIRST_ENTRY <= a["hhmm"][k] < A.LAST_ENTRY]
+        k = int(rng.choice(ok))
+        entry = a["c"][k]
+        risk = (t["entry"] - t["stop"]) / abs(t["entry"]) * abs(entry)
+        order = dict(t, at=k, time=a["times"][k], entry=entry, stop=entry - risk,
+                     target=entry + A.REWARD_RISK * risk)
+        r = A.resolve(a, order)
+        if r["state"] == "CLOSED":
+            rows.append(r)
     return pd.DataFrame(rows)
 
 
-def edge(name, t):
-    """Average result BEFORE slippage and charges, in units of risk (R)."""
-    if t.empty:
-        return f"{name}: no trades"
+def edge(t):
     r = t.gross / t.risk_rs
-    return f"{name}: {r.mean():+.3f}R +/- {1.96 * r.std() / np.sqrt(len(r)):.3f} ({len(r)} tr)"
+    return f"{r.mean():+.3f}R +/- {1.96 * r.std() / np.sqrt(len(r)):.3f}"
 
 
-def diagnose(days, picks, arrays, taken):
-    rng = np.random.default_rng(1)
-
-    def random_time(day):
-        hhmm = day[1]
-        signal = np.zeros(len(hhmm), bool)
-        ok = np.flatnonzero((hhmm >= 1000) & (hhmm <= 1430))
-        if len(ok):
-            signal[rng.choice(ok)] = True
-        return signal
-
-    random_stocks = {}
-    for d, chosen in picks.items():
-        pool = [s for s in arrays if d in arrays[s]]
-        if chosen and pool:
-            random_stocks[d] = list(rng.choice(pool, size=min(len(chosen), len(pool)), replace=False))
-
-    mine = collect(arrays, picks)
-    out = ["ROOT CAUSE CHECK (1:1.5)", ""]
-    if taken.empty or mine.empty:
-        return "\n".join(out + ["No trades to analyse."])
-    n = len(taken)
-    out += ["1) Where the money goes (per trade)",
-            f"Price movement: Rs {taken.gross.sum() / n:+,.0f}",
-            f"Slippage: Rs {-taken.slip.sum() / n:,.0f}",
-            f"Charges: Rs {-taken.charges.sum() / n:,.0f}",
-            f"Net: Rs {taken.net.sum() / n:+,.0f}",
-            "", "2) Edge before costs",
-            edge("My picks + my signal", mine),
-            edge("My picks + RANDOM time", collect(arrays, picks, signal_of=random_time)),
-            edge("RANDOM stocks + my signal", collect(arrays, random_stocks)),
-            "", "3) How far trades went in profit"]
-    out += [f"Reached +{x}R: {(taken.mfe_r >= x).mean() * 100:.0f}%" for x in (0.5, 1.0, 1.5)]
-    exits = taken.reason.value_counts(normalize=True) * 100
-    out += [f"Exits: target {exits.get('TARGET', 0):.0f}%, stop {exits.get('STOP', 0):.0f}%, "
-            f"time {exits.get('TIME', 0):.0f}%", "", "4) By entry hour (before costs)"]
-    for hour, g in mine.groupby([x.hour for x in mine.time]):
-        out.append(edge(f"{hour}:00", g))
-    return "\n".join(out)
-
-
-def report(days, results):
-    out = [f"REAL DATA BACKTEST {days[0]:%b %Y} to {days[-1]:%b %Y}", "After charges + slippage", ""]
-    out += [line(n, t) for n, t in results.items()]
-    t = results["1:1.5"]
-    if not t.empty:
-        wins, losses = t.net[t.net > 0], t.net[t.net <= 0]
-        pf = wins.sum() / -losses.sum() if losses.sum() < 0 else float("inf")
-        out += ["", f"1:1.5: profit factor {pf:.2f}, avg Rs {t.net.mean():,.0f} per trade, "
-                    f"charges Rs {t.charges.sum():,.0f}", "", "Year by year (1:1.5)"]
-        for year, g in t.groupby([x.year for x in t.time]):
-            out.append(f"{year}: {len(g)} tr, win {(g.net > 0).mean() * 100:.0f}%, Rs {g.net.sum():,.0f}")
-    out += ["", "Note: the stock list is today's large companies, so results lean optimistic."]
-    return "\n".join(out)
+def report(name, data, t):
+    out = ["", A.summary(name, t)]
+    if t.empty:
+        return out
+    wins, losses = t.net[t.net > 0].sum(), -t.net[t.net <= 0].sum()
+    passed = len(t) >= 200 and (losses == 0 or wins / losses > 1.3)
+    out.append(f"PASS MARK (200+ trades and PF above 1.3): {'PASSED' if passed else 'FAILED'}")
+    control = random_control(data, t)
+    out.append(f"Edge before charges: {edge(t)}")
+    if len(control):
+        out.append(f"Random entry time:   {edge(control)}")
+    out.append(f"Charges per trade: {(t.charges / t.risk_rs).mean():.2f}R")
+    exits = t.reason.value_counts(normalize=True) * 100
+    out.append("Exits: " + ", ".join(f"{k.lower()} {v:.0f}%" for k, v in exits.items()))
+    out.append(A.summary("Buys", t[t.side > 0]))
+    out.append(A.summary("Sells", t[t.side < 0]))
+    for year, g in t.groupby([x.year for x in t.time]):
+        out.append(f"{year}: {len(g)} tr, win {(g.net > 0).mean() * 100:.0f}%, Rs {g.net.sum():,.0f}")
+    return out
 
 
 def main():
+    if PERIOD not in ("tune", "final"):
+        raise SystemExit("PERIOD must be tune or final")
     A.setup_telegram()
     data = load_kaggle(A.WATCHLIST)
-    top_up(data)
-    days, results, picks, arrays = run(data)
-    text = report(days, results)
+    if PERIOD == "final":
+        top_up(data)
+        data = {s: df[df.index.date >= SPLIT - timedelta(days=30)] for s, df in data.items()}
+        first_day, setups = SPLIT, [A.SETUP]
+    else:
+        data = {s: df[df.index.date < SPLIT] for s, df in data.items()}
+        first_day, setups = None, ["A", "B"]
+    data = {s: df for s, df in data.items() if len(df)}
+    rows = A.all_trades(data, first_day)
+
+    days = sorted({t["time"].date() for t in rows})
+    if not days:
+        raise SystemExit("No setups found. Check the data.")
+    out = [f"SWEEP-SHIFT-GAP, {PERIOD.upper()}: {days[0]:%b %Y} to {days[-1]:%b %Y}, {len(data)} stocks",
+           "After charges + slippage"]
+    for setup in setups:
+        t = A.portfolio(rows, setup)
+        out += report(f"Setup {setup}", data, t)
+        if not t.empty:
+            t.drop(columns="at").to_csv(f"trades_{setup}_{PERIOD}.csv", index=False)
+    out += ["", "Note: the stock list is today's large companies, so results lean optimistic."]
+    text = "\n".join(out)
     print(text)
-    A.send(text)
-    diagnosis = diagnose(days, picks, arrays, results["1:1.5"])
-    print(diagnosis)
-    A.send(diagnosis)
-    if not results["1:1.5"].empty:
-        results["1:1.5"].to_csv("trades_10y.csv", index=False)
-        send_file("trades_10y.csv")
+    for i in range(0, len(text), 3900):      # Telegram message size limit
+        A.send(text[i:i + 3900])
+    for setup in setups:
+        path = f"trades_{setup}_{PERIOD}.csv"
+        if os.path.exists(path):
+            send_file(path)
 
 
 if __name__ == "__main__":
