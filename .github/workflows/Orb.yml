@@ -1,0 +1,44 @@
+name: backtest-opening-breakout
+
+on:
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "tune = 2015-2021 (all variants), final = 2022 onwards (run once)"
+        type: choice
+        options: [tune, final]
+        default: tune
+      variant:
+        description: "final only: the variant you picked from tune"
+        type: choice
+        options: [close-2r, close-day, touch-2r, touch-day]
+        default: close-2r
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      PERIOD: ${{ inputs.period }}
+      VARIANT: ${{ inputs.variant }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt kagglehub
+      - run: python orb.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orb-trades
+          path: orb_*.csv
+          if-no-files-found: ignore
+          
